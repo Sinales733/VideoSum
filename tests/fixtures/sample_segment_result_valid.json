@@ -1,0 +1,35 @@
+{
+  "segment_id": "seg_000001",
+  "time_range": {
+    "start_sec": 0.0,
+    "end_sec": 12.5,
+    "start_timecode": "00:00:00.000",
+    "end_timecode": "00:00:12.500"
+  },
+  "chapter_title": "Intro",
+  "summary": "Shows the intro screen and initial setup steps.",
+  "key_points": [
+    {
+      "text": "Intro screen appears.",
+      "evidence_refs": ["ev_001"],
+      "confidence": 0.9
+    }
+  ],
+  "visual_observations": [],
+  "transcript_observations": [],
+  "technical_terms": [],
+  "code_or_ui_elements": [],
+  "claims": [],
+  "action_items": [],
+  "uncertainties": [],
+  "evidence": [
+    {
+      "id": "ev_001",
+      "source_type": "visual",
+      "source_ref": "frames/frame_001.jpg",
+      "time_sec": 2.5,
+      "quote_or_description": "Application intro screen."
+    }
+  ],
+  "confidence": 0.88
+}

@@ -1,0 +1,2237 @@
+# 总体判断
+
+这个项目**非常适合作为个人本地 CLI 工具实现**。它的核心拆分是正确的：本地工具负责视频工程层面的解析、切片、抽帧、字幕/OCR/ASR 预处理；Codex CLI 只作为“片段理解器”，读取截图、时间戳、元数据和文本包，生成结构化片段摘要。这个边界能避开“让大模型直接理解 mp4 原始二进制”的不可靠路径，也能把失败点拆成可调试的工程模块。
+
+需要明确一个隐私现实：你的工具可以做到**不调用 OpenAI API、不保存 API key、不做 SaaS 后端**；但 Codex CLI 本身仍是 OpenAI 的本地终端客户端，支持本地登录并在本机目录中运行任务，首次运行会要求用 ChatGPT 账号或 API key 认证。也就是说，工具不是 OpenAI API 客户端，但交给 Codex 的截图和文本应按“会进入 Codex 处理链路”的敏感数据处理，不能等同于完全离线。Codex CLI 文档说明它可在本地终端运行、读取选定目录内容、支持 ChatGPT 账号登录，并支持 Windows/macOS/Linux；`codex exec` 支持非交互模式、图片输入、结构化输出 schema、`-o` 输出文件和 sandbox 控制。([OpenAI Developers][1])
+
+---
+
+# 一、需求澄清与边界
+
+## 1. 工具定位
+
+这是一个**个人本地 AI 视频理解/总结工具**，不是公开 SaaS，不做多租户，不做云端队列，不提供公开 HTTP 后端。第一版目标是可靠处理本地视频文件，并把处理后的片段包交给 Codex CLI。
+
+## 2. Codex 的职责边界
+
+Codex 不直接解析 `mp4/mkv/webm/mov` 二进制。它只接收：
+
+```text
+segment_input.md
+metadata.json
+frames/*.jpg 或 *.png
+可选 transcript.txt
+可选 ocr.txt
+```
+
+Codex 的输出是：
+
+```text
+segment_result.json
+```
+
+它的职责是视觉理解、技术内容提炼、证据归因、结构化摘要。视频切片、抽帧、音频提取、OCR、ASR 都属于本地工具职责。
+
+## 3. API 与登录态边界
+
+工具本身不依赖 OpenAI API，不读取、不保存、不复制 Codex token，不要求用户提供 API key。它只通过 `subprocess` 调用本机已经登录好的 `codex` 命令。Codex 官方文档特别提醒 `~/.codex/auth.json` 包含访问 token，应像密码一样保护，不要提交、粘贴或分享。([OpenAI Developers][2])
+
+## 4. MVP 输入边界
+
+MVP 只支持本地视频文件：
+
+```text
+.mp4
+.mkv
+.webm
+.mov
+```
+
+在线视频链接、浏览器插件、平台下载、自动规避平台限制都放到后续模块，并且不处理 DRM 或无权内容。
+
+## 5. 第一版内容类型优先级
+
+优先支持：
+
+```text
+技术视频
+课程录屏
+PPT 讲解
+编程教程
+软件操作教程
+会议录屏
+```
+
+暂不优先支持：
+
+```text
+影视剧情
+综艺
+游戏直播
+高动作密度视频
+复杂人物关系视频
+```
+
+原因是第一类视频通常有稳定画面、屏幕文字、章节结构、术语和操作步骤，适合截图 + OCR/ASR + 时间线总结。
+
+---
+
+# 二、推荐技术栈
+
+## 1. 核心栈
+
+| 类别       | 推荐                                  | 说明                                                                                                                       |
+| -------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 语言       | Python 3.11+                        | Windows 优先，跨平台可扩展。                                                                                                       |
+| CLI      | Typer                               | 适合多子命令、参数类型、自动 help、自动补全；Typer 官方文档强调通过 Python 类型声明 CLI 参数和选项。([Typer][3])                                               |
+| 进程调用     | `subprocess.run` / `Popen`          | 调用 ffmpeg、ffprobe、codex；Python 标准库支持启动外部进程、管道 stdin/stdout/stderr、超时和返回码。([Python documentation][4])                     |
+| 路径处理     | `pathlib.Path`                      | 跨 Windows/Linux/macOS 的路径语义更稳。Python 文档说明 `pathlib` 提供面向对象的文件系统路径类。([Python documentation][5])                           |
+| 视频探测     | ffprobe                             | 获取时长、分辨率、fps、音轨、字幕轨、编码信息。ffprobe 官方文档说明它能收集多媒体流信息，并以人类和机器可读格式输出。([FFmpeg][6])                                            |
+| 视频处理     | FFmpeg                              | 抽帧、音频提取、可选切片。FFmpeg 官方文档说明它可读取多种输入并过滤、转码为多种输出。([FFmpeg][7])                                                              |
+| 图片处理     | Pillow                              | 调整尺寸、压缩、保存 JPEG/PNG、缩略图。Pillow 文档示例包含打开图片、创建保留比例的缩略图并保存为 JPEG。([Pillow (PIL Fork)][8])                                   |
+| 图像分析     | OpenCV                              | 可选用于相似帧去重、亮度/清晰度评分、帧差分析。OpenCV 文档说明 `VideoCapture` 可读取视频文件并逐帧处理。([OpenCV Documentation][9])                              |
+| 场景检测     | PySceneDetect                       | 可选 Phase 8 前后加入。PySceneDetect 的 `ContentDetector` 基于相邻帧内容差异触发 scene cut，`AdaptiveDetector` 可缓解快速运动误检。([SceneDetect][10]) |
+| OCR      | pytesseract / PaddleOCR             | pytesseract 简单轻量，是 Tesseract OCR 的 Python wrapper；PaddleOCR 更适合中英日混合、文档/屏幕文字，但更重。([PyPI][11])                            |
+| ASR      | faster-whisper                      | 本地语音转写；官方 README 称其基于 CTranslate2 重新实现 Whisper，可用 CPU/GPU 和 int8 量化降低资源占用。([GitHub][12])                                 |
+| 结果校验     | JSON Schema + Pydantic / jsonschema | Codex 输出强制 schema，Python 侧再次校验。Pydantic 可从模型自动生成 JSON Schema，兼容 JSON Schema Draft 2020-12。([Pydantic][13])               |
+| 缓存索引     | SQLite                              | 缓存视频、片段、帧、prompt/schema/result hash；SQLite WAL 模式适合本地读写并发和断点续跑。([SQLite][14])                                            |
+| 结果格式     | JSON / JSONL / Markdown             | 片段 JSON、全片 JSONL、最终 Markdown 报告。                                                                                         |
+| Codex 集成 | Codex CLI wrapper                   | 只封装命令调用，不碰认证文件。                                                                                                          |
+
+## 2. FastAPI 是否必要？
+
+MVP **不需要 FastAPI**。这是单用户本地 CLI 工具，核心价值在可重复、可断点、可调试的视频处理流水线。FastAPI 是现代 Python Web API 框架，适合后续做本地 Web UI 或浏览器前端接口，但第一版引入会增加状态管理、CORS、文件安全、异步任务等复杂度。([FastAPI][15])
+
+推荐策略：
+
+```text
+Phase 1–7：纯 CLI
+Phase 8：可选本地 Web UI
+后续：FastAPI + 本地前端 / Tauri / Electron / Gradio
+```
+
+---
+
+# 三、总体架构
+
+## 1. 模块架构
+
+```text
+input_resolver
+  └─ 解析本地路径；未来可扩展 URL/playlist 输入
+
+media_probe
+  └─ 调用 ffprobe，生成 video_manifest.json
+
+segmenter
+  └─ 生成 segment_plan.json；支持 fixed/speech/scene 三种策略
+
+frame_sampler
+  └─ 调用 ffmpeg 抽帧；可选 OpenCV/Pillow 去重、压缩、评分
+
+transcript_provider
+  └─ 读取内嵌字幕、外部 .srt/.vtt，或调用 faster-whisper 本地 ASR
+
+ocr_provider
+  └─ 对关键帧做 OCR；可选 pytesseract / PaddleOCR
+
+segment_pack_builder
+  └─ 为每段生成 segment_input.md、metadata.json、frames/、可选 transcript.txt、ocr.txt
+
+codex_runner
+  └─ 封装 codex exec 调用、图片参数、schema、日志、超时、重试、限流
+
+result_validator
+  └─ JSON parse、JSON Schema 校验、证据引用校验、时间范围校验
+
+merger
+  └─ 合并所有 segment_result.json，生成全片结构
+
+cache_manager
+  └─ 管理 video hash、segment hash、frame hash、prompt/schema hash、断点续跑
+
+report_writer
+  └─ 输出 final_summary.md、timeline.md、notes.md、qa_index.json、可选 HTML
+```
+
+## 2. 推荐处理原则
+
+第一版尽量**不真的切出视频片段文件**，而是生成时间窗口，并用 ffmpeg 在对应时间范围内抽帧。这样减少磁盘占用、编码损失和处理时间。只有后续需要 ASR 分段音频、局部回看或 debug 时，才生成 `segment.mp4` 或 `audio.wav`。
+
+## 3. 运行目录结构
+
+每次处理一个视频生成一个 run：
+
+```text
+runs/
+  2026-05-06_lecture-demo/
+    run_manifest.json
+    video_manifest.json
+    segment_plan.json
+    cache.db
+    logs/
+      ffprobe.log
+      ffmpeg.log
+      codex/
+        seg_000001.jsonl
+        seg_000001.stderr.log
+    segments/
+      seg_000001/
+        metadata.json
+        segment_input.md
+        frames/
+          frame_0001_t000.0.jpg
+          frame_0002_t015.0.jpg
+        transcript.txt
+        ocr.txt
+        segment_result.json
+        validation_report.json
+      seg_000002/
+        ...
+    outputs/
+      final_summary.md
+      timeline.md
+      notes.md
+      qa_index.json
+      segments.jsonl
+```
+
+---
+
+# 四、项目目录结构
+
+```text
+video-codex-summarizer/
+  README.md
+  install.md
+  pyproject.toml
+  .gitignore
+
+  src/
+    vcsum/
+      __init__.py
+      cli.py
+      config.py
+      constants.py
+
+      models/
+        media.py
+        segment.py
+        result.py
+        cache.py
+
+      pipeline/
+        input_resolver.py
+        media_probe.py
+        segmenter.py
+        frame_sampler.py
+        transcript_provider.py
+        ocr_provider.py
+        segment_pack_builder.py
+        codex_runner.py
+        result_validator.py
+        merger.py
+        report_writer.py
+        cache_manager.py
+
+      providers/
+        asr_faster_whisper.py
+        ocr_tesseract.py
+        ocr_paddle.py
+        scene_pyscenedetect.py
+
+      utils/
+        hashing.py
+        subprocesses.py
+        paths.py
+        logging.py
+        images.py
+        timecode.py
+        json_io.py
+
+  schemas/
+    segment_result.schema.json
+    final_summary.schema.json
+    run_manifest.schema.json
+    segment_plan.schema.json
+
+  prompts/
+    segment_analyzer.md
+    merger.md
+    repair_json.md
+
+  tests/
+    unit/
+      test_timecode.py
+      test_hashing.py
+      test_segmenter_fixed.py
+      test_result_validator.py
+      test_cache_manager.py
+    integration/
+      test_probe_ffprobe.py
+      test_extract_frames.py
+      test_codex_runner_mock.py
+      test_resume.py
+    fixtures/
+      videos/
+      sample_segment_result_valid.json
+      sample_segment_result_invalid.json
+
+  examples/
+    basic/
+      README.md
+      sample_config.toml
+
+  docs/
+    architecture.md
+    codex_pipeline.md
+    privacy.md
+    troubleshooting.md
+    prompt_design.md
+
+  runs/
+    .gitkeep
+```
+
+目录用途：
+
+```text
+src/vcsum/          主代码包
+schemas/           所有 JSON Schema
+prompts/           Codex 用 prompt 模板
+tests/             单元测试、集成测试、模拟 Codex 输出测试
+examples/          示例配置、示例命令、示例输出
+runs/              本地运行产物，默认不进 Git
+docs/              架构、隐私、Codex 流水线、故障排查文档
+```
+
+---
+
+# 五、数据流设计
+
+文字版流程图：
+
+```text
+video file
+  ↓
+input_resolver
+  ↓
+ffprobe / media_probe
+  ↓
+video_manifest.json
+  ↓
+segmenter
+  ↓
+segment_plan.json
+  ↓
+frame_sampler / ffmpeg frame extraction
+  ↓
+frames/*.jpg
+  ↓
+optional transcript_provider
+  ├─ embedded subtitles
+  ├─ external .srt/.vtt
+  └─ local ASR via faster-whisper
+  ↓
+optional ocr_provider
+  └─ OCR on selected frames
+  ↓
+segment_pack_builder
+  ↓
+segment_input.md + metadata.json + frames + transcript/ocr
+  ↓
+codex_runner
+  ↓
+codex exec with images + schema
+  ↓
+segment_result.json
+  ↓
+result_validator
+  ↓
+valid segment results / retry queue
+  ↓
+merger
+  ↓
+outputs/
+  ├─ final_summary.md
+  ├─ timeline.md
+  ├─ notes.md
+  ├─ qa_index.json
+  └─ segments.jsonl
+```
+
+---
+
+# 六、切片策略
+
+## 策略 1：固定时间切片
+
+默认 MVP 策略。
+
+推荐参数：
+
+```text
+--segment-minutes 3
+--min-segment-sec 60
+--max-segment-sec 300
+```
+
+设计：
+
+```text
+1. 用 ffprobe 获取视频 duration。
+2. 按固定窗口生成 [start, end]。
+3. 最后一段如果小于 30 秒，则并入前一段。
+4. 每段不生成视频文件，只保存时间范围。
+5. 后续抽帧时用 ffmpeg -ss / -t 在对应范围抽取。
+```
+
+优点：
+
+```text
+确定性强
+实现简单
+不依赖 ASR/OCR/场景检测
+容易断点续跑
+容易控制每段截图数量和 Codex 输入规模
+```
+
+缺点：
+
+```text
+可能切断一句话或一个操作步骤
+章节边界不够自然
+```
+
+第一版优先做它，因为它能最快验证完整链路：probe → plan → extract → package → codex → validate → merge。
+
+## 策略 2：基于字幕/语音停顿切片
+
+适合课程、会议、讲座。
+
+输入来源：
+
+```text
+内嵌字幕
+外部 .srt/.vtt
+faster-whisper transcript segments
+VAD/silence detection
+```
+
+设计：
+
+```text
+1. 先得到 transcript segments：
+   [
+     {"start": 12.3, "end": 18.7, "text": "..."},
+     ...
+   ]
+
+2. 根据停顿长度切分：
+   pause >= 1.5s 作为候选边界。
+
+3. 合并规则：
+   - 小于 min_segment_sec 的段向后合并
+   - 大于 max_segment_sec 的段强制拆分
+   - 尽量在句号、章节词、slide change 附近切
+
+4. 输出 segment_plan.json。
+```
+
+推荐参数：
+
+```text
+--strategy speech
+--pause-threshold-sec 1.5
+--segment-minutes 3
+--max-segment-sec 360
+```
+
+优点：
+
+```text
+语义边界自然
+适合讲座和会议
+最终总结更像章节笔记
+```
+
+缺点：
+
+```text
+依赖 ASR 或字幕质量
+中文/英文混合可能出现错分
+ASR 会增加本地算力成本
+```
+
+## 策略 3：基于画面变化/场景检测切片
+
+适合 PPT、录屏、软件演示。
+
+实现路径：
+
+```text
+方案 A：PySceneDetect ContentDetector / AdaptiveDetector
+方案 B：FFmpeg select/scdet 过滤器
+方案 C：自研 OpenCV 帧差 + hash + 最小时长规则
+```
+
+PySceneDetect 的 `ContentDetector` 是基于相邻帧颜色/强度变化检测 cut，`AdaptiveDetector` 用滚动平均缓解快速运动误检，适合后续做可选模块。([SceneDetect][10]) FFmpeg 也有 `select` 过滤器和 `scene` 变量，以及 `scdet` 场景变化检测过滤器。([FFmpeg][16])
+
+设计：
+
+```text
+1. 以较低 fps 扫描视频，例如 1fps 或 2fps。
+2. 检测明显 slide change / scene cut。
+3. 过滤过短 scene：
+   min_scene_len >= 20s
+4. 将过短 scene 合并，将过长 scene 再按固定时长拆分。
+5. 对代码/软件操作录屏降低敏感度，避免鼠标移动和小 UI 变化产生过多片段。
+```
+
+推荐参数：
+
+```text
+--strategy scene
+--scene-threshold 27
+--min-scene-sec 30
+--max-segment-sec 300
+```
+
+第一版不优先它，因为技术录屏中的鼠标移动、滚动、终端刷新会导致过多误切。它适合作为 Phase 8 左右的增强策略。
+
+---
+
+# 七、抽帧策略
+
+## 1. 默认策略
+
+推荐默认：
+
+```text
+每段 3–8 张截图
+默认 max_frames = 6
+默认 frame_interval_sec = 15
+默认 long_edge = 1600 或 1920
+默认 JPEG quality = 90–95
+```
+
+对 3 分钟片段：
+
+```text
+180 秒 / 15 秒 = 12 张候选图
+去重 + 评分 + 均匀采样后保留 6 张
+```
+
+## 2. 固定间隔抽帧
+
+候选命令：
+
+```bash
+ffmpeg -hide_banner -y \
+  -ss 00:03:00 \
+  -t 00:03:00 \
+  -i "video.mp4" \
+  -vf "fps=1/15,scale='min(1920,iw)':-2" \
+  -q:v 2 \
+  "frames/frame_%04d.jpg"
+```
+
+FFmpeg 的 filters 文档说明 `fps` 可设置输出帧率，`select` 也可按表达式选择帧；这些能力适合固定间隔和精确范围抽帧。([FFmpeg][16])
+
+## 3. 每段最多 N 张图
+
+候选帧数量超过 `max_frames` 时：
+
+```text
+1. 先去掉黑屏、纯色、模糊图。
+2. 用 perceptual hash / SSIM 去重。
+3. 按时间均匀选取剩余帧。
+4. 保证至少包含：
+   - 段首附近 1 张
+   - 段中 1–2 张
+   - 段尾附近 1 张
+```
+
+## 4. 去重相似帧
+
+推荐两级去重：
+
+```text
+快速级：
+  imagehash phash/dhash，汉明距离 <= 5 判为近似重复
+
+精细级：
+  OpenCV 灰度 SSIM 或均方差，过于相似则保留更清晰的一张
+```
+
+缓存中记录：
+
+```json
+{
+  "frame_path": "frames/frame_0003_t045.0.jpg",
+  "timestamp_sec": 45.0,
+  "sha256": "...",
+  "phash": "...",
+  "sharpness_score": 123.4,
+  "brightness_score": 0.72
+}
+```
+
+## 5. PPT / 代码 / 软件界面类视频优化
+
+这类视频的关键是文字可读性：
+
+```text
+1. 不把长边压得太小；默认 long_edge=1920。
+2. 对低分辨率视频不要盲目放大超过 2x。
+3. JPEG quality >= 90。
+4. OCR 前可单独生成 PNG 或高质量 JPEG。
+5. 对代码视频优先保留终端/编辑器内容变化帧。
+6. 对 PPT 视频优先保留 slide 切换后的稳定帧，而不是转场中间帧。
+7. 对软件教程保留 UI 状态变化帧，例如设置页、弹窗、菜单、运行结果。
+```
+
+## 6. 控制 Codex 输入图片数量
+
+默认预算：
+
+```text
+每段最多 6 张
+每个视频最多 300 张进入 Codex
+超过时提示估算并要求 --yes 或 --force-cost
+```
+
+运行前估算：
+
+```text
+estimated_segments = ceil(duration / segment_seconds)
+estimated_images = estimated_segments * max_frames
+```
+
+建议阈值：
+
+```text
+<= 50 张：正常
+50–200 张：显示提示
+> 200 张：默认要求 --yes
+> 500 张：建议增大 segment-minutes 或降低 max-frames
+```
+
+---
+
+# 八、Codex 调用设计
+
+Codex CLI 的 `--image` 支持把一张或多张图片附加到初始 prompt，`--output-schema` 支持指定 JSON Schema，`-o/--output-last-message` 可把最终消息写到文件，`PROMPT` 也支持 `-` 从 stdin 读取。([OpenAI Developers][17])
+
+## 1. codex_runner 职责
+
+```text
+1. 组装 codex exec 命令。
+2. 支持 dry-run，只生成 segment 包。
+3. 支持 read-only sandbox。
+4. 支持 prompt + stdin。
+5. 支持 --image 多图输入。
+6. 支持 --output-schema。
+7. 支持 -o 写入 segment_result.json。
+8. 支持超时、失败重试、JSON 修复重试。
+9. 支持日志记录，但不记录 token、auth 文件、敏感环境变量。
+10. 支持限流、单片段断点续跑、多片段批处理。
+```
+
+## 2. 推荐默认调用
+
+```bash
+codex exec \
+  --sandbox read-only \
+  --ask-for-approval never \
+  --skip-git-repo-check \
+  --image "frames/frame_0001_t000.0.jpg,frames/frame_0002_t015.0.jpg,frames/frame_0003_t030.0.jpg" \
+  --output-schema "../../schemas/segment_result.schema.json" \
+  -o "segment_result.json" \
+  "You are a video segment understanding agent. Read the segment package from stdin and return JSON only." \
+  < "segment_input.md"
+```
+
+说明：
+
+```text
+--sandbox read-only        Codex 只读理解片段包，不应修改文件
+--ask-for-approval never   非交互批处理避免卡住
+--skip-git-repo-check      run 目录不一定是 Git repo
+--image                   多张关键帧
+--output-schema           约束 JSON 结构
+-o                         输出最后消息到 segment_result.json
+stdin                      传入 segment_input.md
+```
+
+## 3. dry-run
+
+```bash
+vcsum extract video.mp4 --run runs/demo --dry-run
+```
+
+行为：
+
+```text
+生成 video_manifest.json
+生成 segment_plan.json
+生成 segments/*/metadata.json
+生成 segments/*/segment_input.md
+生成 frames
+不调用 codex
+```
+
+## 4. 失败重试策略
+
+```text
+Retry 0：
+  正常调用 Codex。
+
+Retry 1：
+  如果输出不是 JSON 或 schema 校验失败，追加更严格系统提示：
+  “Return JSON only. Do not include Markdown fences.”
+
+Retry 2：
+  使用 repair_json prompt：
+  输入原始输出、schema、metadata，要求只修复格式，不新增事实。
+
+Retry 3：
+  标记 failed，写 validation_report.json，不阻塞其他片段。
+```
+
+## 5. 日志策略
+
+记录：
+
+```text
+codex command argv，隐藏敏感路径
+start/end time
+duration
+return code
+stderr 摘要
+stdout / JSONL event 日志
+schema hash
+prompt hash
+input hash
+codex --version
+```
+
+不记录：
+
+```text
+~/.codex/auth.json
+CODEX_API_KEY
+OPENAI_API_KEY
+完整环境变量
+用户 home 下非必要路径
+```
+
+## 6. 限流与断点
+
+默认：
+
+```text
+--concurrency 1
+--codex-timeout-sec 600
+--retries 2
+--skip-existing true
+```
+
+长视频可用：
+
+```bash
+vcsum analyze --run runs/demo --codex --concurrency 1 --resume
+```
+
+---
+
+# 九、片段理解 Prompt 设计
+
+保存为：
+
+```text
+prompts/segment_analyzer.md
+```
+
+可直接使用：
+
+````text
+你是一个“视频片段理解器”。你不会读取原始视频文件，只能基于以下输入进行分析：
+
+1. metadata.json 中的片段元数据、时间范围、帧列表。
+2. segment_input.md 中的说明、时间戳、上下文。
+3. 随 prompt 附带的关键帧图片。
+4. 可选 transcript.txt 中的语音转写或字幕。
+5. 可选 ocr.txt 中的画面文字识别结果。
+
+严格规则：
+
+- 只基于已提供的截图、OCR、转写、元数据回答。
+- 不要编造没有证据的内容。
+- 不要把不确定内容写成确定事实。
+- 如果证据不足，明确写入 uncertainties。
+- 每个重要结论尽量提供 evidence。
+- evidence 必须区分来源类型：
+  - visual：来自截图观察。
+  - transcript：来自 transcript.txt。
+  - ocr：来自 ocr.txt。
+  - metadata：来自 metadata.json。
+- 对技术视频、课程视频、代码教程、软件操作教程，重点识别：
+  - 本片段主题。
+  - 讲解的概念、步骤、命令、代码、UI 操作。
+  - 屏幕上可见的重要文字。
+  - 讲者明确表达的结论。
+  - 需要复习或后续确认的问题。
+- 如果截图与转写冲突，记录 conflict 或 uncertainty，不要强行合并。
+- 如果没有 transcript 或 OCR，就不要假设讲者说了什么。
+- 如果看不清代码或 UI，写明看不清，不要猜测具体内容。
+- 输出必须是合法 JSON。
+- 不要输出 Markdown。
+- 不要使用 ```json 代码块。
+- 不要输出 schema 中未定义的字段。
+
+输出语言：中文。
+技术术语可保留英文原文，并在 technical_terms 中解释。
+
+请根据输入生成 segment_result.json，字段必须符合提供的 JSON Schema。
+````
+
+---
+
+# 十、segment_result.schema.json
+
+保存为：
+
+```text
+schemas/segment_result.schema.json
+```
+
+完整示例：
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Video Segment Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "segment_id",
+    "time_range",
+    "chapter_title",
+    "summary",
+    "key_points",
+    "visual_observations",
+    "transcript_observations",
+    "technical_terms",
+    "code_or_ui_elements",
+    "claims",
+    "action_items",
+    "uncertainties",
+    "evidence",
+    "confidence"
+  ],
+  "properties": {
+    "segment_id": {
+      "type": "string",
+      "description": "Stable segment id, e.g. seg_000001."
+    },
+    "time_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_sec", "end_sec", "start_timecode", "end_timecode"],
+      "properties": {
+        "start_sec": { "type": "number", "minimum": 0 },
+        "end_sec": { "type": "number", "minimum": 0 },
+        "start_timecode": {
+          "type": "string",
+          "pattern": "^\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?$"
+        },
+        "end_timecode": {
+          "type": "string",
+          "pattern": "^\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?$"
+        }
+      }
+    },
+    "chapter_title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Short inferred title for this segment."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise summary of this segment based only on evidence."
+    },
+    "key_points": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/evidenced_text" }
+    },
+    "visual_observations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/observation" }
+    },
+    "transcript_observations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/observation" }
+    },
+    "technical_terms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["term", "explanation", "evidence_refs", "confidence"],
+        "properties": {
+          "term": { "type": "string" },
+          "explanation": { "type": "string" },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "confidence": { "$ref": "#/$defs/confidence" }
+        }
+      }
+    },
+    "code_or_ui_elements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "name_or_text", "description", "evidence_refs", "confidence"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "code",
+              "command",
+              "terminal",
+              "editor",
+              "slide",
+              "diagram",
+              "browser",
+              "app_ui",
+              "menu",
+              "dialog",
+              "other"
+            ]
+          },
+          "name_or_text": { "type": "string" },
+          "description": { "type": "string" },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "confidence": { "$ref": "#/$defs/confidence" }
+        }
+      }
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim", "support_level", "evidence_refs", "confidence"],
+        "properties": {
+          "claim": { "type": "string" },
+          "support_level": {
+            "type": "string",
+            "enum": ["strong", "medium", "weak", "uncertain", "conflicting"]
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "confidence": { "$ref": "#/$defs/confidence" }
+        }
+      }
+    },
+    "action_items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/evidenced_text" }
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["description", "reason", "related_evidence_refs"],
+        "properties": {
+          "description": { "type": "string" },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "insufficient_visual_detail",
+              "missing_transcript",
+              "missing_ocr",
+              "ambiguous_transcript",
+              "conflicting_evidence",
+              "too_few_frames",
+              "other"
+            ]
+          },
+          "related_evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/evidence_item" }
+    },
+    "confidence": { "$ref": "#/$defs/confidence" }
+  },
+  "$defs": {
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "evidenced_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "evidence_refs", "confidence"],
+      "properties": {
+        "text": { "type": "string" },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "confidence": { "$ref": "#/$defs/confidence" }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation", "evidence_refs", "confidence"],
+      "properties": {
+        "observation": { "type": "string" },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "confidence": { "$ref": "#/$defs/confidence" }
+      }
+    },
+    "evidence_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source_type", "source_ref", "time_sec", "quote_or_description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Evidence id referenced elsewhere, e.g. ev_001."
+        },
+        "source_type": {
+          "type": "string",
+          "enum": ["visual", "transcript", "ocr", "metadata"]
+        },
+        "source_ref": {
+          "type": "string",
+          "description": "Frame path, transcript line range, OCR block id, or metadata key."
+        },
+        "time_sec": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "quote_or_description": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
+```
+
+JSON Schema 中 `additionalProperties: false` 用来限制未定义字段；JSON Schema 官方说明该关键字可控制对象中未列出的额外属性，设为 `false` 时不允许额外属性。([JSON Schema][18])
+
+---
+
+# 十一、全片合并 Prompt 设计
+
+保存为：
+
+```text
+prompts/merger.md
+```
+
+可直接使用：
+
+```text
+你是“全片视频总结合并器”。
+
+输入是一组已经通过 JSON Schema 校验的 segment_result.json，按时间顺序排列。你的任务是基于这些片段结果生成完整视频总结。
+
+严格规则：
+
+- 只使用 segment_result.json 中的信息。
+- 不要新增没有片段证据支持的结论。
+- 合并重复信息，但不要删除重要时间点。
+- 保留时间轴。
+- 不确定内容必须保留为“待确认”或“不确定”，不要写成确定事实。
+- 如果相邻片段主题相同，可以合并为同一章节，但要保留各自时间范围。
+- 如果不同片段存在冲突，请在“待确认点/冲突点”中说明。
+- 输出 Markdown，不要输出 JSON。
+- 输出语言为中文。
+- 技术术语可保留英文。
+
+请生成 final_summary.md，结构如下：
+
+# 视频总结
+
+## 1. 总摘要
+用 3–8 句话概括整个视频。只写有证据支持的内容。
+
+## 2. 章节目录
+用表格列出：
+- 时间范围
+- 章节标题
+- 核心内容
+- 相关 segment_id
+
+## 3. 时间轴
+按时间顺序列出每个片段：
+- 时间范围
+- 片段标题
+- 关键点
+- 重要视觉/转写证据摘要
+- 不确定点
+
+## 4. 关键观点
+合并重复观点，给出支持它们的时间范围或 segment_id。
+
+## 5. 详细笔记
+按章节写结构化学习笔记。适合技术视频、课程视频、代码教程、软件操作教程。
+
+## 6. 技术术语表
+列出术语、解释、首次出现时间、相关片段。
+
+## 7. 操作步骤 / 代码 / UI 要点
+如果视频包含命令、代码、软件操作、配置步骤，请整理为可复习清单。没有证据时写“未观察到”。
+
+## 8. 可复习问题
+生成 5–15 个问题，帮助复习视频内容。每个问题尽量关联时间范围。
+
+## 9. 待确认点
+列出所有 uncertainties、低置信度 claims、证据冲突、看不清的代码或 UI。
+
+## 10. 附录：片段索引
+列出 segment_id、时间范围、标题、confidence。
+```
+
+---
+
+# 十二、MVP 开发阶段
+
+## Phase 0：环境探测与安装检查
+
+目标：
+
+```text
+确认 Python、ffmpeg、ffprobe、codex、可选 OCR/ASR 是否可用。
+```
+
+输入：
+
+```text
+用户运行 vcsum doctor
+```
+
+输出：
+
+```text
+doctor_report.json
+终端摘要
+```
+
+关键实现点：
+
+```text
+shutil.which 检查命令
+ffmpeg -version
+ffprobe -version
+codex --version
+可选：codex exec 最小 smoke test
+可选：pytesseract / paddleocr / faster_whisper import 检查
+```
+
+验收标准：
+
+```text
+缺失组件有清晰错误和安装建议
+Windows PowerShell 下路径正常
+不触碰 Codex auth 文件
+```
+
+可能失败点：
+
+```text
+ffmpeg 未加入 PATH
+Codex 未登录
+Windows 路径包含空格
+PowerShell quoting 错误
+```
+
+测试用例：
+
+```bash
+vcsum doctor
+vcsum doctor --check-codex
+pytest -k doctor
+```
+
+## Phase 1：本地视频 ffprobe + 固定时间切片计划
+
+目标：
+
+```text
+读取本地视频元数据，生成固定时间 segment_plan.json。
+```
+
+输入：
+
+```text
+video.mp4
+--segment-minutes 3
+```
+
+输出：
+
+```text
+video_manifest.json
+segment_plan.json
+```
+
+关键实现点：
+
+```text
+ffprobe -v error -print_format json -show_format -show_streams
+解析 duration、width、height、fps、audio/subtitle streams
+固定窗口切片
+最后短片段合并
+```
+
+验收标准：
+
+```text
+30 秒视频生成 1 段
+5 分钟视频按 3 分钟生成 2 段
+无音频视频仍可生成计划
+```
+
+可能失败点：
+
+```text
+ffprobe 输出缺失 duration
+VFR 视频 fps 字段异常
+格式不可识别
+```
+
+测试：
+
+```bash
+vcsum probe examples/short.mp4
+vcsum plan examples/lecture.mp4 --segment-minutes 3
+pytest -k "probe or segmenter_fixed"
+```
+
+## Phase 2：抽帧与片段包生成
+
+目标：
+
+```text
+按 segment_plan 抽帧并生成 segment_input.md / metadata.json。
+```
+
+输入：
+
+```text
+video.mp4
+segment_plan.json
+```
+
+输出：
+
+```text
+segments/seg_xxxxxx/frames/*.jpg
+segments/seg_xxxxxx/metadata.json
+segments/seg_xxxxxx/segment_input.md
+```
+
+关键实现点：
+
+```text
+ffmpeg -ss/-t 抽帧
+max_frames 控制
+Pillow 压缩/缩放
+帧 timestamp 记录
+无有效截图时标记 segment 状态
+```
+
+验收标准：
+
+```text
+每段 3–6 张图
+metadata 中帧路径和时间戳正确
+segment_input.md 可人工阅读
+```
+
+可能失败点：
+
+```text
+抽帧 0 张
+图片过大
+视频损坏
+ffmpeg 返回码非 0
+```
+
+测试：
+
+```bash
+vcsum extract examples/lecture.mp4 --run runs/demo --max-frames 6
+pytest -k extract_frames
+```
+
+## Phase 3：Codex 单片段调用
+
+目标：
+
+```text
+对一个 segment 包调用 Codex，输出 segment_result.json。
+```
+
+输入：
+
+```text
+segments/seg_000001/
+```
+
+输出：
+
+```text
+segment_result.json
+codex log
+```
+
+关键实现点：
+
+```text
+codex exec
+--sandbox read-only
+--image
+--output-schema
+-o
+stdin 传 segment_input.md
+```
+
+验收标准：
+
+```text
+成功生成合法 JSON
+不输出 Markdown fence
+日志可定位失败原因
+```
+
+可能失败点：
+
+```text
+Codex 未登录
+Codex 超时
+Codex 无法读取图片
+输出非 JSON
+```
+
+测试：
+
+```bash
+vcsum analyze --run runs/demo --segment seg_000001 --codex
+pytest -k codex_runner_mock
+```
+
+## Phase 4：JSON Schema 校验和失败重试
+
+目标：
+
+```text
+确保 Codex 输出稳定可消费。
+```
+
+输入：
+
+```text
+segment_result.json
+segment_result.schema.json
+```
+
+输出：
+
+```text
+validation_report.json
+valid / failed 状态
+```
+
+关键实现点：
+
+```text
+json.loads
+jsonschema validate 或 Pydantic validate
+字段 required 校验
+evidence_refs 引用存在性校验
+失败后 retry / repair
+```
+
+验收标准：
+
+```text
+非法 JSON 被识别
+schema 缺字段被识别
+修复成功后可继续 merge
+```
+
+可能失败点：
+
+```text
+Codex 增加额外字段
+time_range 和 metadata 不一致
+evidence_refs 指向不存在 id
+```
+
+测试：
+
+```bash
+vcsum validate runs/demo/segments/seg_000001/segment_result.json
+pytest -k schema
+```
+
+## Phase 5：多片段批处理和断点续跑
+
+目标：
+
+```text
+批量处理所有片段，跳过已完成片段。
+```
+
+输入：
+
+```text
+runs/demo/
+```
+
+输出：
+
+```text
+所有 segment_result.json
+segments.jsonl
+status report
+```
+
+关键实现点：
+
+```text
+SQLite cache
+segment 状态：pending/running/succeeded/failed/skipped
+--resume
+--retry-failed
+--concurrency
+输入 hash 匹配则跳过
+```
+
+验收标准：
+
+```text
+中断后再次运行能从未完成片段继续
+已通过校验片段不重复调用 Codex
+失败片段可单独重试
+```
+
+可能失败点：
+
+```text
+cache 状态和文件状态不一致
+并发写 SQLite 锁冲突
+部分片段输出损坏
+```
+
+测试：
+
+```bash
+vcsum analyze --run runs/demo --codex --resume
+vcsum status --run runs/demo
+pytest -k resume
+```
+
+## Phase 6：全片合并报告
+
+目标：
+
+```text
+把所有 segment_result.json 合并成最终报告。
+```
+
+输入：
+
+```text
+segments/*/segment_result.json
+prompts/merger.md
+```
+
+输出：
+
+```text
+outputs/final_summary.md
+outputs/timeline.md
+outputs/notes.md
+outputs/qa_index.json
+outputs/segments.jsonl
+```
+
+关键实现点：
+
+```text
+本地 deterministic timeline 生成
+可选 Codex text-only merge
+重复观点合并
+不确定点保留
+```
+
+验收标准：
+
+```text
+final_summary.md 有章节、时间轴、术语表、问题、待确认点
+timeline.md 按时间排序
+qa_index.json 可解析
+```
+
+可能失败点：
+
+```text
+某些片段缺失
+片段顺序错乱
+低置信度内容被写成确定结论
+```
+
+测试：
+
+```bash
+vcsum merge --run runs/demo
+pytest -k merger
+```
+
+## Phase 7：可选 OCR/ASR
+
+目标：
+
+```text
+增加本地 OCR 和 ASR，提高技术视频理解质量。
+```
+
+输入：
+
+```text
+frames/*.jpg
+audio stream / subtitles
+```
+
+输出：
+
+```text
+ocr.txt
+transcript.txt
+```
+
+关键实现点：
+
+```text
+OCR provider interface
+ASR provider interface
+字幕优先于 ASR
+ASR 输出带时间戳
+OCR 输出带 frame id
+```
+
+验收标准：
+
+```text
+没有 OCR/ASR 依赖时不影响主流程
+启用后 segment_input.md 包含 OCR/transcript 摘要
+```
+
+可能失败点：
+
+```text
+Tesseract 未安装
+PaddleOCR 版本接口变化
+faster-whisper 模型下载失败
+CPU 太慢
+```
+
+测试：
+
+```bash
+vcsum extract video.mp4 --run runs/demo --ocr tesseract
+vcsum transcribe video.mp4 --run runs/demo --asr faster-whisper
+pytest -k "ocr or asr"
+```
+
+## Phase 8：简单 UI 或浏览器插件
+
+目标：
+
+```text
+在 CLI 稳定后提供本地查看界面。
+```
+
+输入：
+
+```text
+runs/demo/
+```
+
+输出：
+
+```text
+本地 HTML 报告
+可选 FastAPI/Gradio/Tauri UI
+```
+
+关键实现点：
+
+```text
+先做静态 HTML
+再做本地 Web UI
+不做公开服务
+```
+
+验收标准：
+
+```text
+可浏览时间轴、截图、片段摘要
+不需要上传视频
+```
+
+可能失败点：
+
+```text
+文件路径暴露
+浏览器访问权限
+UI 提前复杂化
+```
+
+测试：
+
+```bash
+vcsum render-html --run runs/demo
+```
+
+---
+
+# 十三、命令行设计
+
+## 1. 初始化
+
+```bash
+vcsum init
+```
+
+行为：
+
+```text
+创建默认配置 .vcsum/config.toml
+创建 runs/
+复制或检查 schemas/prompts
+提示 .gitignore 建议
+```
+
+参数：
+
+```text
+--force
+--config PATH
+```
+
+## 2. 环境检查
+
+```bash
+vcsum doctor
+vcsum doctor --check-codex
+vcsum doctor --check-ocr --check-asr
+```
+
+行为：
+
+```text
+检查 Python、ffmpeg、ffprobe、codex、可选 OCR/ASR。
+```
+
+## 3. 探测视频
+
+```bash
+vcsum probe video.mp4
+```
+
+参数：
+
+```text
+--json
+--output video_manifest.json
+```
+
+行为：
+
+```text
+运行 ffprobe，打印摘要，保存 manifest。
+```
+
+## 4. 生成切片计划
+
+```bash
+vcsum plan video.mp4 --segment-minutes 3
+```
+
+参数：
+
+```text
+--strategy fixed|speech|scene
+--segment-minutes 3
+--min-segment-sec 60
+--max-segment-sec 300
+--output segment_plan.json
+```
+
+行为：
+
+```text
+生成 segment_plan.json，不抽帧。
+```
+
+## 5. 抽帧和生成片段包
+
+```bash
+vcsum extract video.mp4 --run runs/demo
+```
+
+参数：
+
+```text
+--segment-minutes 3
+--strategy fixed
+--frame-interval-sec 15
+--max-frames 6
+--long-edge 1920
+--image-format jpg|png
+--ocr none|tesseract|paddle
+--asr none|faster-whisper
+--dry-run
+--overwrite
+```
+
+行为：
+
+```text
+生成 run 目录、segment 目录、frames、metadata、segment_input。
+```
+
+## 6. 分析片段
+
+```bash
+vcsum analyze --run runs/demo --codex
+```
+
+参数：
+
+```text
+--segment seg_000001
+--codex
+--dry-run
+--resume
+--retry-failed
+--concurrency 1
+--timeout-sec 600
+--retries 2
+--prompt prompts/segment_analyzer.md
+--schema schemas/segment_result.schema.json
+--codex-sandbox read-only
+--codex-profile NAME
+```
+
+行为：
+
+```text
+调用 Codex CLI，生成并校验 segment_result.json。
+```
+
+## 7. 合并报告
+
+```bash
+vcsum merge --run runs/demo
+```
+
+参数：
+
+```text
+--with-codex-merge
+--prompt prompts/merger.md
+--output-dir outputs
+--include-failed false
+```
+
+行为：
+
+```text
+生成 final_summary.md、timeline.md、notes.md、qa_index.json。
+```
+
+## 8. 全流程
+
+```bash
+vcsum all video.mp4 --segment-minutes 3 --max-frames 6 --codex
+```
+
+参数：
+
+```text
+--run runs/demo
+--strategy fixed
+--ocr none|tesseract|paddle
+--asr none|faster-whisper
+--dry-run
+--resume
+--yes
+```
+
+行为：
+
+```text
+probe → plan → extract → analyze → merge
+```
+
+## 9. 状态与重试
+
+```bash
+vcsum status --run runs/demo
+vcsum retry --run runs/demo --failed
+vcsum validate --run runs/demo
+```
+
+---
+
+# 十四、缓存与断点续跑
+
+## 1. Hash 设计
+
+| 对象                  | Hash 输入                                                                |
+| ------------------- | ---------------------------------------------------------------------- |
+| video_hash          | 文件大小、mtime、可选完整 SHA256、前后 16MB hash                                    |
+| probe_hash          | video_hash + ffprobe 输出摘要                                              |
+| segment_hash        | video_hash + start/end + segment strategy + strategy params            |
+| frame_hash          | 图片内容 SHA256                                                            |
+| frame_set_hash      | 所有 frame_hash + timestamp                                              |
+| transcript_hash     | transcript.txt 内容                                                      |
+| ocr_hash            | ocr.txt 内容                                                             |
+| segment_input_hash  | metadata + segment_input + frame_set_hash + transcript_hash + ocr_hash |
+| prompt_hash         | prompts/segment_analyzer.md 内容                                         |
+| schema_hash         | segment_result.schema.json 内容                                          |
+| codex_config_hash   | codex version + model/profile + sandbox mode                           |
+| analysis_input_hash | segment_input_hash + prompt_hash + schema_hash + codex_config_hash     |
+| result_hash         | normalized segment_result.json SHA256                                  |
+
+## 2. SQLite 表
+
+```text
+videos
+  video_id, path, size, mtime, video_hash, duration, created_at
+
+segments
+  segment_id, video_id, start_sec, end_sec, segment_hash, status
+
+frames
+  frame_id, segment_id, path, timestamp_sec, sha256, phash, width, height
+
+analysis_runs
+  segment_id, analysis_input_hash, prompt_hash, schema_hash, status, started_at, ended_at
+
+results
+  segment_id, result_path, result_hash, validation_status, confidence
+```
+
+## 3. 跳过规则
+
+如果满足：
+
+```text
+segment_result.json 存在
+validation_report.json 为 valid
+analysis_input_hash 未变化
+```
+
+则跳过该片段。
+
+## 4. 触发重新分析
+
+以下任一变化会触发重新分析：
+
+```text
+视频文件变化
+切片策略变化
+抽帧参数变化
+frame 内容变化
+transcript/ocr 变化
+segment_input.md 变化
+segment_analyzer prompt 变化
+segment_result schema 变化
+Codex model/profile 变化
+```
+
+## 5. Prompt/schema 修改后的行为
+
+```text
+默认：
+  只重跑受影响片段。
+
+--force-reanalyze：
+  全部重跑。
+
+--reuse-frames：
+  不重新抽帧，只重跑 Codex。
+```
+
+---
+
+# 十五、错误处理
+
+| 错误                    | 处理                                                   |
+| --------------------- | ---------------------------------------------------- |
+| ffmpeg 不存在            | `vcsum doctor` 报错，提示安装并加入 PATH。                      |
+| ffprobe 失败            | 保存 stderr，显示返回码，停止 plan。                             |
+| 视频格式不支持               | 根据扩展名和 ffprobe 返回判断，给出明确错误。                          |
+| 无法抽帧                  | 标记 segment failed_extract，不调用 Codex。                 |
+| 图片过大                  | 自动 long_edge 缩放，保留原图 hash。                           |
+| 某片段没有有效截图             | 允许 transcript-only 分析；无 transcript 则 skipped。        |
+| Codex 未登录             | `doctor --check-codex` 或 analyze 阶段提示先运行 `codex` 登录。 |
+| Codex 命令超时            | kill 子进程，记录 timeout，进入 retry 队列。                     |
+| Codex 输出不是合法 JSON     | retry stricter prompt，再 repair_json。                 |
+| JSON Schema 校验失败      | 保存 validation_report.json，重试或 failed_validation。     |
+| evidence_refs 不存在     | schema 后二级业务校验失败，要求修复。                               |
+| OCR 模块未安装             | 如果用户启用 OCR，报 optional dependency missing；未启用则忽略。     |
+| ASR 模块未安装             | 同上。                                                  |
+| 长视频片段太多               | 估算图片数和片段数，超过阈值要求 `--yes`。                            |
+| SQLite busy           | 设置 busy_timeout，写入用短事务，必要时 concurrency=1。            |
+| Windows 路径 quoting 错误 | subprocess 使用 argv list，不拼接 shell 字符串。               |
+
+---
+
+# 十六、测试计划
+
+## 1. 测试矩阵
+
+| 场景           | 重点验证                              |
+| ------------ | --------------------------------- |
+| 30 秒短视频      | 单片段、最少帧、末尾处理。                     |
+| 5 分钟课程视频     | 2 个固定片段、报告合并。                     |
+| 1 小时技术讲座     | 多片段、断点续跑、用量估算。                    |
+| PPT 录屏       | slide 文字可读性、OCR 可选增强。             |
+| 代码教程         | 代码/终端/UI 元素识别字段。                  |
+| 无音频视频        | transcript 缺失但视觉分析正常。             |
+| 低分辨率视频       | 不过度压缩、不误判 OCR。                    |
+| 竖屏视频         | scale、抽帧、报告显示正常。                  |
+| 中英文混合视频      | OCR/ASR 文本保留英文术语。                 |
+| Codex 输出损坏模拟 | JSON parse fail、repair、failed 状态。 |
+| 断点续跑测试       | 中断后跳过已完成片段。                       |
+| Schema 校验测试  | 缺字段、额外字段、错误类型。                    |
+
+## 2. 测试命令
+
+```bash
+pytest
+
+pytest -k segmenter_fixed
+pytest -k result_validator
+pytest -k resume
+pytest -k codex_runner_mock
+
+vcsum doctor
+vcsum probe tests/fixtures/videos/short.mp4
+vcsum all tests/fixtures/videos/short.mp4 --run runs/test-short --dry-run
+```
+
+## 3. Codex mock 测试
+
+不应在 CI 中真实调用 Codex。设计：
+
+```text
+codex_runner 支持 --codex-bin tests/fixtures/fake_codex.py
+fake_codex.py 输出：
+  valid JSON
+  invalid JSON
+  schema-invalid JSON
+  timeout
+  non-zero exit
+```
+
+---
+
+# 十七、安全与隐私
+
+## 1. 默认安全原则
+
+```text
+本地处理，不默认上传原视频。
+不做公开 Web 服务。
+不保存 Codex token。
+不读取 ~/.codex/auth.json。
+不记录敏感环境变量。
+不处理 DRM 或无权内容。
+```
+
+## 2. 重要隐私提示
+
+交给 Codex 的内容包括：
+
+```text
+截图
+OCR 文本
+转写文本
+视频标题或路径中的可能敏感信息
+metadata
+```
+
+所以它可能包含：
+
+```text
+会议内容
+客户名称
+代码
+密钥截图
+内部文档
+个人信息
+```
+
+默认提供：
+
+```text
+--dry-run          只生成片段包，不调用 Codex
+--local-only       禁止调用 Codex，只做本地处理
+--redact-paths     segment_input 中隐藏用户 home 路径
+--max-frames       控制传入截图数量
+```
+
+## 3. .gitignore
+
+项目必须包含：
+
+```gitignore
+runs/
+outputs/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.wav
+*.mp3
+*.flac
+
+.vcsum/cache.db
+*.sqlite
+*.db
+
+.codex/
+auth.json
+*.token
+*.key
+.env
+
+__pycache__/
+.pytest_cache/
+```
+
+## 4. Codex auth 防护
+
+不要把个人登录态设计成公开服务后端。不要把 `~/.codex/auth.json` 复制到 run 目录。不要在日志中记录 `CODEX_HOME` 下的 token 内容。Codex 官方文档明确提醒 `auth.json` 包含访问 token，应像密码一样处理。([OpenAI Developers][2])
+
+---
+
+# 十八、优先级与取舍
+
+第一版不要做：
+
+```text
+完整浏览器插件
+多用户服务
+云端队列
+高并发
+自动规避平台限制
+复杂影视剧情理解
+完整语义搜索 RAG
+自动下载在线视频
+复杂权限系统
+长视频智能成本优化器
+```
+
+第一版只做：
+
+```text
+可靠的本地 CLI MVP
+固定时间切片
+稳定抽帧
+片段包生成
+Codex 单片段分析
+JSON Schema 校验
+断点续跑
+Markdown 报告
+```
+
+---
+
+# 十九、最终交付物
+
+开发完成后应有：
+
+```text
+README.md
+install.md
+pyproject.toml 或 requirements.txt
+src/vcsum/ 代码
+schemas/segment_result.schema.json
+schemas/final_summary.schema.json
+prompts/segment_analyzer.md
+prompts/merger.md
+prompts/repair_json.md
+tests/
+examples/
+sample outputs
+docs/architecture.md
+docs/codex_pipeline.md
+docs/privacy.md
+docs/troubleshooting.md
+```
+
+README 至少包含：
+
+```text
+项目定位
+隐私提示
+安装步骤
+Windows 使用说明
+基本命令
+MVP 示例
+常见错误
+不支持事项
+```
+
+---
+
+# 二十、给 Codex 执行开发的任务拆分
+
+下面的任务粒度适合一次交给 Codex CLI 一个小任务执行，避免一次性生成完整项目。
+
+| #  | 任务名                     | 目标                                                        | 修改文件范围                                                      | 验收标准                                          | 建议测试命令                                                       | 不允许做的事             |
+| -- | ----------------------- | --------------------------------------------------------- | ----------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------ | ------------------ |
+| 1  | 初始化 Python 项目骨架         | 创建包结构、pyproject、README 占位                                 | `pyproject.toml`, `src/vcsum/*`, `README.md`                | `python -m vcsum --help` 或 console script 可运行 | `python -m vcsum --help`                                     | 不实现视频处理，不调用 Codex  |
+| 2  | Typer CLI 基础命令          | 添加 `init/doctor/probe/plan/extract/analyze/merge/all` 空命令 | `src/vcsum/cli.py`                                          | 每个命令有 help 和参数占位                              | `vcsum --help`, `vcsum plan --help`                          | 不写业务逻辑             |
+| 3  | 配置与路径模块                 | 实现默认配置、run 路径生成、Windows 路径处理                              | `config.py`, `utils/paths.py`                               | 能创建 `runs/<name>/`                            | `vcsum init`                                                 | 不写入用户 home 敏感目录    |
+| 4  | 环境检查 doctor             | 检查 ffmpeg/ffprobe/codex 可执行文件                             | `pipeline/*doctor*`, `utils/subprocesses.py`                | 缺失命令时报清晰错误                                    | `vcsum doctor`                                               | 不读取 Codex auth 文件  |
+| 5  | ffprobe media_probe     | 调用 ffprobe 输出 video_manifest.json                         | `pipeline/media_probe.py`, `models/media.py`                | mp4 能解析 duration/resolution/fps/streams       | `vcsum probe tests/fixtures/videos/short.mp4`                | 不抽帧，不切片            |
+| 6  | 固定时间 segmenter          | 根据 duration 生成 segment_plan.json                          | `pipeline/segmenter.py`, `models/segment.py`                | 5 分钟视频按 3 分钟生成 2 段                            | `vcsum plan video.mp4 --segment-minutes 3`                   | 不做 scene/speech    |
+| 7  | run manifest            | 保存 run_manifest、video_manifest、segment_plan               | `pipeline/cache_manager.py`, `json_io.py`                   | run 目录结构稳定                                    | `vcsum plan ... --run runs/demo`                             | 不引入 SQLite         |
+| 8  | FFmpeg 抽帧基础             | 按 segment 抽帧到 frames/                                     | `pipeline/frame_sampler.py`                                 | 每段有候选帧                                        | `vcsum extract video.mp4 --run runs/demo`                    | 不做 OCR/ASR         |
+| 9  | 图片缩放与质量控制               | 用 Pillow 控制 long_edge、JPEG quality                        | `utils/images.py`, `frame_sampler.py`                       | 输出图片不超过设定 long_edge                           | `pytest -k images`                                           | 不修改原视频             |
+| 10 | 帧去重与 max_frames         | 实现 hash/简单去重/均匀采样                                         | `utils/hashing.py`, `frame_sampler.py`                      | 每段图片数 <= max_frames                           | `vcsum extract ... --max-frames 6`                           | 不引入复杂 scene 检测     |
+| 11 | segment_pack_builder    | 生成 metadata.json 和 segment_input.md                       | `pipeline/segment_pack_builder.py`                          | segment_input 可读，含帧列表和时间戳                     | `vcsum extract ...`                                          | 不调用 Codex          |
+| 12 | segment_result schema   | 添加 schema 文件和基础校验器                                        | `schemas/segment_result.schema.json`, `result_validator.py` | valid/invalid fixture 测试通过                    | `pytest -k result_validator`                                 | 不改 Codex prompt    |
+| 13 | Codex runner subprocess | 封装 codex exec 命令构建和执行                                     | `pipeline/codex_runner.py`                                  | mock codex 可生成 output 文件                      | `pytest -k codex_runner_mock`                                | 不真实依赖 OpenAI API   |
+| 14 | 单片段 analyze             | `vcsum analyze --segment` 调用 runner                       | `cli.py`, `codex_runner.py`, `result_validator.py`          | 单个片段生成并校验 result                              | `vcsum analyze --run runs/demo --segment seg_000001 --codex` | 不批量处理              |
+| 15 | Prompt 模板               | 添加 segment_analyzer.md 并加载                                | `prompts/segment_analyzer.md`, `segment_pack_builder.py`    | runner 使用 prompt 文件                           | `pytest -k prompt`                                           | 不把 prompt 写死在代码里   |
+| 16 | JSON 修复重试               | 非 JSON/schema fail 后重试或 repair                            | `codex_runner.py`, `prompts/repair_json.md`                 | invalid mock 输出可进入 retry                      | `pytest -k retry`                                            | 不无限重试              |
+| 17 | SQLite cache v1         | 建表并记录 video/segment/result 状态                             | `cache_manager.py`, `models/cache.py`                       | cache.db 创建，状态可查询                             | `vcsum status --run runs/demo`                               | 不做并发               |
+| 18 | 断点续跑                    | 实现 `--resume` 跳过已完成片段                                     | `cache_manager.py`, `cli.py`                                | 中断后再次运行只处理 pending                            | `pytest -k resume`                                           | 不删除已有结果            |
+| 19 | 多片段批处理                  | 批量 analyze 所有片段                                           | `pipeline/*`, `cli.py`                                      | 所有 pending 片段处理完成                             | `vcsum analyze --run runs/demo --codex --resume`             | 默认不高并发             |
+| 20 | 本地 merge 报告             | 不调用 Codex，先生成 timeline/segments.jsonl                     | `merger.py`, `report_writer.py`                             | Markdown 时间轴正确                                | `vcsum merge --run runs/demo`                                | 不生成复杂 UI           |
+| 21 | Codex merge 可选          | 用 merger prompt 生成 final_summary.md                       | `prompts/merger.md`, `merger.py`                            | `--with-codex-merge` 可用                       | `vcsum merge --run runs/demo --with-codex-merge`             | 不强制调用 Codex        |
+| 22 | 错误处理统一化                 | 定义异常类型和用户友好错误                                             | `errors.py`, `utils/subprocesses.py`, `cli.py`              | 常见错误有明确 message                               | `pytest -k errors`                                           | 不吞异常               |
+| 23 | fake_codex 测试夹具         | 模拟 valid/invalid/timeout Codex                            | `tests/fixtures/fake_codex.py`, `tests/integration/*`       | CI 不需要真实 Codex                                | `pytest -k fake_codex`                                       | 不访问网络              |
+| 24 | OCR provider 接口         | 定义 OCR 抽象和 none provider                                  | `ocr_provider.py`, `providers/ocr_*`                        | 未安装 OCR 不影响主流程                                | `vcsum extract ... --ocr none`                               | 不默认安装 PaddleOCR    |
+| 25 | pytesseract OCR         | 可选启用 tesseract OCR                                        | `providers/ocr_tesseract.py`                                | 输出 ocr.txt                                    | `vcsum extract ... --ocr tesseract`                          | 不强制要求用户安装          |
+| 26 | ASR provider 接口         | 定义 transcript provider 和字幕读取                              | `transcript_provider.py`                                    | 外部 `.srt/.vtt` 可读取                            | `pytest -k transcript`                                       | 不先做 faster-whisper |
+| 27 | faster-whisper ASR      | 可选本地 ASR                                                  | `providers/asr_faster_whisper.py`                           | 输出带时间戳 transcript.txt                         | `vcsum transcribe ... --asr faster-whisper`                  | 不默认下载大模型           |
+| 28 | scene strategy 插件       | 加 PySceneDetect 可选切片                                      | `providers/scene_pyscenedetect.py`, `segmenter.py`          | `--strategy scene` 可生成 plan                   | `vcsum plan video.mp4 --strategy scene`                      | 不替代 fixed 默认       |
+| 29 | 文档与隐私说明                 | 完成 docs 和 README                                          | `README.md`, `install.md`, `docs/*`                         | 新用户能按文档跑通 dry-run                             | 人工验收                                                         | 不宣传为完全离线 Codex     |
+| 30 | 示例输出                    | 添加 sample outputs                                         | `examples/`, `docs/`                                        | 有 final_summary 示例                            | 人工验收                                                         | 不提交真实私人视频          |
+
+---
+
+# 推荐 MVP 默认配置
+
+```toml
+[video]
+supported_extensions = ["mp4", "mkv", "webm", "mov"]
+
+[segment]
+strategy = "fixed"
+segment_minutes = 3
+min_segment_sec = 60
+max_segment_sec = 300
+
+[frames]
+frame_interval_sec = 15
+max_frames_per_segment = 6
+long_edge = 1920
+image_format = "jpg"
+jpeg_quality = 92
+dedupe = true
+
+[codex]
+enabled = false
+sandbox = "read-only"
+ask_for_approval = "never"
+timeout_sec = 600
+retries = 2
+concurrency = 1
+skip_git_repo_check = true
+
+[optional]
+ocr = "none"
+asr = "none"
+
+[privacy]
+dry_run_default = false
+redact_user_paths = true
+save_codex_jsonl = true
+save_raw_codex_stderr = true
+```
+
+# 第一版最短可交付路径
+
+```text
+Phase 0 doctor
+→ Phase 1 probe + fixed plan
+→ Phase 2 extract + segment package
+→ Phase 3 one segment codex
+→ Phase 4 schema validation
+→ Phase 5 batch + resume
+→ Phase 6 merge report
+```
+
+这条路径完成后，已经能满足你的核心目标：输入本地视频，自动切成片段包，把截图和文本交给 Codex CLI，得到结构化片段结果，再合并成完整视频总结。
+
+[1]: https://developers.openai.com/codex/cli "CLI – Codex | OpenAI Developers"
+[2]: https://developers.openai.com/codex/noninteractive "Non-interactive mode – Codex | OpenAI Developers"
+[3]: https://typer.tiangolo.com/ "Typer"
+[4]: https://docs.python.org/3/library/subprocess.html "subprocess — Subprocess management — Python 3.14.5rc1 documentation"
+[5]: https://docs.python.org/3/library/pathlib.html "pathlib — Object-oriented filesystem paths — Python 3.14.5rc1 documentation"
+[6]: https://ffmpeg.org/ffprobe.html "      ffprobe Documentation
+"
+[7]: https://ffmpeg.org/ffmpeg.html "      ffmpeg Documentation
+"
+[8]: https://pillow.readthedocs.io/en/stable/reference/Image.html "Image module - Pillow (PIL Fork) 12.2.0 documentation"
+[9]: https://docs.opencv.org/4.x/dd/d43/tutorial_py_video_display.html "OpenCV: Getting Started with Videos"
+[10]: https://www.scenedetect.com/docs/latest/api/detectors.html "Detectors — PySceneDetect 0.7 documentation"
+[11]: https://pypi.org/project/pytesseract/ "pytesseract · PyPI"
+[12]: https://github.com/SYSTRAN/faster-whisper "GitHub - SYSTRAN/faster-whisper: Faster Whisper transcription with CTranslate2 · GitHub"
+[13]: https://pydantic.dev/docs/validation/latest/concepts/json_schema/ "JSON Schema | Pydantic Docs"
+[14]: https://sqlite.org/wal.html "Write-Ahead Logging"
+[15]: https://fastapi.tiangolo.com/ "FastAPI"
+[16]: https://ffmpeg.org/ffmpeg-filters.html "      FFmpeg Filters Documentation
+"
+[17]: https://developers.openai.com/codex/cli/reference "Command line options – Codex CLI | OpenAI Developers"
+[18]: https://json-schema.org/understanding-json-schema/reference/object "JSON Schema - object"

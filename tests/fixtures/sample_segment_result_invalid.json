@@ -1,0 +1,22 @@
+{
+  "segment_id": "seg_000001",
+  "time_range": {
+    "start_sec": 0.0,
+    "end_sec": 12.5,
+    "start_timecode": "00:00:00.000",
+    "end_timecode": "00:00:12.500"
+  },
+  "chapter_title": "Intro",
+  "summary": "Shows the intro screen and initial setup steps.",
+  "key_points": [],
+  "visual_observations": [],
+  "transcript_observations": [],
+  "technical_terms": [],
+  "code_or_ui_elements": [],
+  "claims": [],
+  "action_items": [],
+  "uncertainties": [],
+  "evidence": [],
+  "confidence": 0.88,
+  "unexpected_field": "should fail"
+}
